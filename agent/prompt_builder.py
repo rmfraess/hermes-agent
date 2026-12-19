@@ -813,8 +813,11 @@ _WINDOWS_BASH_SHELL_HINT = (
     # no-tmp: ok — illustrates the MSYS path that FAILS for native Windows tools
     "path conversion is disabled here, so `git -C /c/Users/x` or `node /tmp/a.js` fails with 'cannot change to'/'not "
     "found' even though `cd /c/Users/x` (a bash builtin) works. Pass `C:/Users/x`-style forward-slash native paths to "
-    # no-tmp: ok — tells the model what NOT to use
-    "native tools, and prefer `$LOCALAPPDATA/Temp` (or `$TMPDIR`, which Hermes points at its own scratch dir) for scratch files a native tool must read — never a bare `/tmp`. When "
+    "native tools. For scratch files a native tool must read, use the absolute 'Scratch directory' printed above, not `$TMPDIR`: on Windows "
+    # no-tmp: ok — names the MSYS path a native tool cannot resolve
+    "`$TMPDIR` may point elsewhere or use an MSYS path (`/tmp`, `/c/...`) that native tools do not treat as absolute; if you need that path, convert it with "
+    "`cygpath -m \"$TMPDIR\"` first. In `cmd.exe /d /c`, a bare command name is not searched for in the current directory when "
+    "`NoDefaultCurrentDirectoryInExePath` is set (Hermes sets it), so run a local script with an explicit path: `cmd.exe /d /c '.\\name.cmd'`. When "
     "answering prompts in a pty background process, use process(submit) — never process(write) with a bare trailing "
     "newline: Enter on a Windows PTY is a carriage return, and a lone `\\n"
     "` is not delivered as a line terminator, so the child's prompt silently never returns. When a CLI offers a "
@@ -936,7 +939,10 @@ def _local_host_hints() -> list[str]:
     # The model reaches for the system temp dir by reflex (tmpfs on most Linux hosts, fills RAM);
     # naming Hermes' scratch dir here is what makes the TMPDIR export a habit rather than a hidden default.
     try:
-        host_lines.append(f"Scratch directory: {get_scratch_dir()} (TMPDIR points here; write temporary files "
+        scratch_dir = get_scratch_dir()
+        # Windows always has an OS-set TEMP/TMP, which the boot hook never overrides, so TMPDIR does not follow.
+        tmpdir_note = "" if sys.platform == "win32" and not is_wsl() else "TMPDIR points here; "
+        host_lines.append(f"Scratch directory: {scratch_dir} ({tmpdir_note}write temporary files "
                           "and probes there, never under the system temp dir; entries idle for 24h are pruned)")
     except OSError:
         pass
