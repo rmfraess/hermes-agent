@@ -15,6 +15,7 @@ from contextvars import ContextVar
 from dataclasses import asdict
 from typing import Any, Optional
 
+from agent.transports.anthropic import oauth_bridge_name_aliases
 from tools import context as tool_context, schemas
 from tools.arg_coercion import coerce_tool_args
 from tools.context import CallIds
@@ -183,10 +184,20 @@ def _resolve_parked_bridge_call(
     return None, (name, entries[0]["arguments"], True)
 
 
+def bridge_scope_kwargs(agent: Any) -> dict[str, Any]:
+    """The agent's Tool Search bridge scope for ``handle_function_call``: its toolset grant and
+    its route's advertised-name map (never model input)."""
+    return {"enabled_toolsets": getattr(agent, "enabled_toolsets", None),
+            "disabled_toolsets": getattr(agent, "disabled_toolsets", None),
+            "tool_name_aliases": oauth_bridge_name_aliases(agent)}
+
+
 def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
                           enabled_toolsets: Optional[list[str]], disabled_toolsets: Optional[list[str]],
-                          ids: Optional[CallIds] = None):
+                          ids: Optional[CallIds] = None, tool_name_aliases: Optional[dict[str, str]] = None):
     """Handle a Tool Search bridge call (tool_search / tool_describe / tool_call).
+
+    ``tool_name_aliases`` is the calling route's advertised-name map (tool_describe only).
 
     None when *function_name* is not a bridge tool; ``(result, None)`` for a
     finished catalog read or error; ``(None, (name, args))`` when a validated
@@ -211,7 +222,8 @@ def _dispatch_bridge_tool(function_name: str, function_args: dict[str, Any],
     if function_name == ts.TOOL_SEARCH_NAME:
         return ts.dispatch_tool_search(args, current_tool_defs=current_defs, call=call), None
     if function_name == ts.TOOL_DESCRIBE_NAME:
-        return ts.dispatch_tool_describe(args, current_tool_defs=current_defs, call=call), None
+        return ts.dispatch_tool_describe(args, current_tool_defs=current_defs, call=call,
+                                         name_aliases=tool_name_aliases), None
     # Session-scoped names for the error path below: a core tool stripped from this
     # session (clarify in a subagent) must not be told to "call it directly".
     underlying_name, underlying_args, err = ts.resolve_underlying_call(args, ts.session_tool_names(current_defs))
@@ -405,7 +417,7 @@ def handle_function_call(
     skip_pre_tool_call_hook: bool = False, skip_tool_request_middleware: bool = False,
     skip_tool_execution_middleware: bool = False, tool_request_middleware_trace: Optional[list[dict[str, Any]]] = None,
     enabled_toolsets: Optional[list[str]] = None, disabled_toolsets: Optional[list[str]] = None,
-    conversation_id: Optional[str] = None,
+    conversation_id: Optional[str] = None, tool_name_aliases: Optional[dict[str, str]] = None,
 ) -> str:
     """Route a tool call through hooks/middleware to the registry; returns a JSON string.
 
@@ -439,7 +451,8 @@ def handle_function_call(
     if function_name in {"tool_search", "tool_describe"}:
         _emit_on_tool_start_hook(function_name=function_name, function_args=function_args, ids=ids,
                                  middleware_trace=trace)
-    bridged = _dispatch_bridge_tool(function_name, function_args, enabled_toolsets, disabled_toolsets, ids)
+    bridged = _dispatch_bridge_tool(function_name, function_args, enabled_toolsets, disabled_toolsets, ids,
+                                    tool_name_aliases=tool_name_aliases)
     if bridged is not None:
         result, underlying = bridged
         if underlying is None:

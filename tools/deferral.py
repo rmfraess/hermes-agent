@@ -851,7 +851,11 @@ def _record_search_metric(current_tool_defs: list[dict[str, Any]], *, hits: int,
 
 def dispatch_tool_describe(args: dict[str, Any], *, current_tool_defs: list[dict[str, Any]],
                            config: Optional[ToolSearchConfig] = None,
-                           connector_describe: Optional[Any] = None, call: Optional[Any] = None) -> str:
+                           connector_describe: Optional[Any] = None, call: Optional[Any] = None,
+                           name_aliases: Optional[Dict[str, str]] = None) -> str:
+    """``name_aliases`` (advertised name -> registered name) is the trusted route's own map, never
+    model input: a requested alias is looked up and gated as its target but keyed as requested.
+    A name that is itself offered, remote or registered keeps priority over the alias."""
     config = config or load_config_readonly()
     names, err = _string_list_arg(
         args, "names", dedupe=True, max_items=_MAX_DESCRIBE_NAMES_PER_CALL,
@@ -868,23 +872,27 @@ def dispatch_tool_describe(args: dict[str, Any], *, current_tool_defs: list[dict
     errors: dict[str, str] = {}
     session_names = session_tool_names(current_tool_defs)
     for name in names:
-        fn = by_name.get(name)
-        remote_fn = remote_schemas.get(name)
+        target = name
+        if (name_aliases and name in name_aliases and name not in by_name and name not in remote_schemas
+                and _registry_entry(name) is None):
+            target = name_aliases[name]
+        fn = by_name.get(target)
+        remote_fn = remote_schemas.get(target)
         if fn is not None:
             tools[name] = {"description": fn.get("description", ""),
                            "parameters": fn.get("parameters", {})}
         elif isinstance(remote_fn, dict):
             tools[name] = {"description": str(remote_fn.get("description", "")),
                            "parameters": remote_fn.get("parameters", {})}
-        elif is_connector_name(name):
+        elif is_connector_name(target):
             (undescribed if hosted_failure else not_found).append(name)
-        elif unavailable := session_unavailable_error(name, session_names):
+        elif unavailable := session_unavailable_error(target, session_names):
             # A core tool absent here, deferred or not: tool_search cannot surface it.
             errors[name] = unavailable
-        elif _registry_entry(name) is not None and not is_deferrable_tool_name(
-            name, load_config_readonly().effective_defer_tools):
+        elif _registry_entry(target) is not None and not is_deferrable_tool_name(
+            target, load_config_readonly().effective_defer_tools):
             # Registered but bridge/core/GUI-surface: a real name, wrong door.
-            errors[name] = not_deferrable_error(name, session_names)
+            errors[name] = not_deferrable_error(target, session_names)
         else:
             not_found.append(name)
     result: dict[str, Any] = {"tools": tools}

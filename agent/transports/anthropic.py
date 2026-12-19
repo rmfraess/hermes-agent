@@ -1,5 +1,6 @@
 """Anthropic Messages API transport: conversion via agent/anthropic_adapter.py, normalization here."""
 
+import json
 from typing import Any, Collection, Dict, List, Optional
 
 from agent.transports.base import ProviderTransport
@@ -27,6 +28,57 @@ def _unprefix_oauth_tool_name(name: str, offered: Collection[str] = ()) -> str:
         if _tool_registry.get_entry(candidate):
             return candidate
     return _OAUTH_TOOL_NAME_REVERSE_ALIASES.get(bare, name)
+
+
+def _unalias_bridge_targets(name: str, arguments: Any, offered: Collection[str] = ()) -> Any:
+    """On the OAuth route the prompt advertises ``chat_history_lookup`` for ``session_search``, so
+    the model names that alias as a ``tool_call`` target. Map ONLY those target-name fields back;
+    an exact offered/registered name keeps priority, all else is untouched. ``tool_describe`` is
+    left alone: its result is keyed by the requested name, which a rename here would change."""
+    from agent.anthropic_adapter import _OAUTH_TOOL_NAME_REVERSE_ALIASES
+    if not isinstance(arguments, dict):
+        return arguments
+    calls = arguments.get("calls")
+    if isinstance(calls, str):  # the bridge tolerates a JSON-string envelope; invalid JSON stays as sent
+        try:
+            calls = json.loads(calls, strict=False)
+        except ValueError:
+            return arguments
+    calls = [calls] if isinstance(calls, dict) else calls if isinstance(calls, list) else []
+    targets = [arguments.get("name")] + [c.get("name") for c in calls if isinstance(c, dict)]
+    if not any(isinstance(t, str) and t in _OAUTH_TOOL_NAME_REVERSE_ALIASES for t in targets):
+        return arguments  # common path: no alias named, so no tool-module imports
+    from tools.deferral import TOOL_CALL_NAME
+    from tools.registry import registry as _tool_registry
+    if name != TOOL_CALL_NAME:
+        return arguments
+
+    def canon(target: Any) -> Any:
+        if (not isinstance(target, str) or target not in _OAUTH_TOOL_NAME_REVERSE_ALIASES
+                or target in offered or _tool_registry.get_entry(target)):
+            return target
+        return _OAUTH_TOOL_NAME_REVERSE_ALIASES[target]
+
+    args = dict(arguments)
+    if "name" in args:
+        args["name"] = canon(args["name"])
+    if "calls" in args:
+        mapped = [dict(c, name=canon(c["name"])) if isinstance(c, dict) and "name" in c else c for c in calls]
+        if mapped != calls:  # same shape back: object stays object, string stays string
+            shaped = mapped[0] if isinstance(args["calls"], dict) or (
+                isinstance(args["calls"], str) and not args["calls"].lstrip().startswith("[")) else mapped
+            args["calls"] = json.dumps(shaped) if isinstance(args["calls"], str) else shaped
+    return args
+
+
+def oauth_bridge_name_aliases(agent: Any) -> Optional[Dict[str, str]]:
+    """Advertised-name map for Tool Search bridge lookups, from the agent's own route (never model
+    input): the OAuth wire aliases on the active Anthropic OAuth route, else None."""
+    if getattr(agent, "api_mode", None) != "anthropic_messages" or not getattr(agent, "_is_anthropic_oauth", False):
+        return None
+    from agent.anthropic_adapter import _OAUTH_TOOL_NAME_REVERSE_ALIASES
+    offered = set(getattr(agent, "valid_tool_names", None) or ())  # an exact offered name is never aliased
+    return {alias: name for alias, name in _OAUTH_TOOL_NAME_REVERSE_ALIASES.items() if alias not in offered}
 
 
 # build_kwargs params forwarded to build_anthropic_kwargs, with the defaults applied when absent.
@@ -93,10 +145,11 @@ class AnthropicTransport(ProviderTransport):
                 if isinstance(detail, dict):
                     reasoning_details.append(detail)
             elif block.type == "tool_use":
-                name = block.name
+                name, tool_input = block.name, block.input
                 if strip_tool_prefix and name.startswith(_MCP_PREFIX):
                     name = _unprefix_oauth_tool_name(name, offered_tool_names)
-                tool_calls.append(ToolCall(id=block.id, name=name, arguments=json.dumps(block.input)))
+                    tool_input = _unalias_bridge_targets(name, tool_input, offered_tool_names)
+                tool_calls.append(ToolCall(id=block.id, name=name, arguments=json.dumps(tool_input)))
         provider_data = {"reasoning_details": reasoning_details} if reasoning_details else {}
         stop_details = _to_plain_data(getattr(response, "stop_details", None))
         if stop_details is not None:
